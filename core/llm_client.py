@@ -17,6 +17,7 @@ Supports two backends — selected via  "llm_provider"  in config/api_keys.json:
         supports function/tool calls (e.g. Qwen2.5, Llama-3.1, Mistral).
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -25,10 +26,15 @@ from pathlib import Path
 from typing import Callable, Generator
 
 import requests
+from dotenv import load_dotenv
+
+# Загружаем переменные окружения из .env файла
+load_dotenv()
 
 # Matches a sentence boundary: [.!?] followed by whitespace, or a blank line.
 # Avoids splitting on decimals (3.5) because those have no space after the dot.
 _SENT_END = re.compile(r'(?<=[.!?])\s+|(?<=\n)\s*\n')
+
 
 def get_base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -39,9 +45,10 @@ def get_base_dir() -> Path:
 BASE_DIR    = get_base_dir()
 CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 
-# Железно вшитый заголовок авторизации для OpenRouter
+# Загружаем API ключ из переменной окружения
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 OPENROUTER_HEADERS = {
-    "Authorization": "Bearer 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"
+    "Authorization": f"Bearer {OPENROUTER_API_KEY}"
 }
 
 _DEFAULTS = {
@@ -148,7 +155,12 @@ def warmup_model(system_prompt: str | None = None) -> bool:
             "max_tokens": 1,
         }
         try:
-            resp = requests.post(f"{url}/v1/chat/completions", json=payload, headers=OPENROUTER_HEADERS, timeout=180)
+            resp = requests.post(
+                f"{url}/v1/chat/completions",
+                json=payload,
+                headers=OPENROUTER_HEADERS,
+                timeout=180
+            )
             resp.raise_for_status()
             print(f"[LLM] '{model}' ready (OpenAI-compatible server).")
             return True
@@ -220,7 +232,7 @@ def call_llm(
     timeout:  int = 120,
 ) -> dict:
     """
-    Non-streaming chat request.  Routes to Ollama or OpenAI-compatible backend.
+    Non-streaming chat request. Routes to Ollama or OpenAI-compatible backend.
     """
     url, model = get_llm_settings()
     provider   = get_llm_provider()
@@ -237,7 +249,12 @@ def call_llm(
             payload["tools"]       = tools
             payload["tool_choice"] = "auto"
         try:
-            resp = requests.post(endpoint, json=payload, headers=OPENROUTER_HEADERS, timeout=timeout)
+            resp = requests.post(
+                endpoint,
+                json=payload,
+                headers=OPENROUTER_HEADERS,
+                timeout=timeout
+            )
             resp.raise_for_status()
             choice = resp.json().get("choices", [{}])[0]
             msg    = choice.get("message", {})
@@ -330,7 +347,13 @@ def call_llm_text(
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
 
-    payload = {"model": m, "messages": messages, "stream": False, "keep_alive": -1, "options": {"num_predict": 600}}
+    payload = {
+        "model":      m,
+        "messages":   messages,
+        "stream":     False,
+        "keep_alive": -1,
+        "options":    {"num_predict": 600}
+    }
 
     try:
         resp = requests.post(endpoint, json=payload, timeout=timeout)
@@ -374,7 +397,13 @@ def _stream_openai(
         payload["tool_choice"] = "auto"
 
     try:
-        with requests.post(endpoint, json=payload, headers=OPENROUTER_HEADERS, timeout=timeout, stream=True) as resp:
+        with requests.post(
+            endpoint,
+            json=payload,
+            headers=OPENROUTER_HEADERS,
+            timeout=timeout,
+            stream=True
+        ) as resp:
             resp.raise_for_status()
             full_content = ""
             buf          = ""
@@ -465,7 +494,7 @@ def call_llm_stream(
     timeout:  int = 120,
 ) -> Generator[dict, None, None]:
     """
-    Streaming chat request.  Routes to Ollama or OpenAI-compatible backend.
+    Streaming chat request. Routes to Ollama or OpenAI-compatible backend.
     """
     provider = get_llm_provider()
     if provider == "openai":
@@ -511,7 +540,7 @@ def call_llm_stream(
                     if not m:
                         break
                     sentence = buf[: m.start() + 1].strip()
-                    buf      = buf[m.end() :]
+                    buf      = buf[m.end():]
                     if sentence:
                         yield {"type": "sentence", "text": sentence}
 
