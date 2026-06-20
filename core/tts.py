@@ -10,6 +10,9 @@ from __future__ import annotations
 import asyncio
 import os
 import queue as _queue
+import re
+import shutil
+import subprocess
 import threading
 from typing import Callable, Optional
 
@@ -29,6 +32,179 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 # ---------------------------------------------------------------------------
 # Audio playback helpers
 # ---------------------------------------------------------------------------
+
+_OUTPUT_DEVICE_LOCK = threading.Lock()
+
+
+def _has_channels(devices, index: int, channel_key: str) -> bool:
+    try:
+        return devices[index][channel_key] > 0
+    except Exception:
+        return False
+
+
+def _current_default_input() -> int | None:
+    current = sd.default.device
+    input_index = current[0] if isinstance(current, (list, tuple)) else current
+    return input_index if isinstance(input_index, int) and input_index >= 0 else None
+
+
+def _current_default_output() -> int | None:
+    current = sd.default.device
+    output_index = current[1] if isinstance(current, (list, tuple)) else current
+    return output_index if isinstance(output_index, int) and output_index >= 0 else None
+
+
+def _find_output_device(preferred: str | int | None = None) -> int | None:
+    devices = sd.query_devices()
+
+    override = str(
+        preferred
+        or os.getenv("MARKXL_OUTPUT_DEVICE")
+        or os.getenv("MARKXL_SPEAKER_DEVICE")
+        or ""
+    ).strip()
+    if override:
+        if override.isdigit() and _has_channels(devices, int(override), "max_output_channels"):
+            return int(override)
+        needle = override.lower()
+        for i, d in enumerate(devices):
+            if _has_channels(devices, i, "max_output_channels") and needle in d["name"].lower():
+                return i
+        print(f"[TTS] Warning: output device '{override}' not found; using auto-detect.")
+
+    default_output = _current_default_output()
+    if default_output is not None and _has_channels(devices, default_output, "max_output_channels"):
+        return default_output
+
+    preferred_tokens = (
+        "default", "pipewire", "pulse", "jack", "speaker",
+        "speakers", "headphone", "analog", "built-in",
+    )
+    ignored_tokens = ("monitor", "input", "microphone", "mic", "capture")
+    for token in preferred_tokens:
+        for i, d in enumerate(devices):
+            name = d["name"].lower()
+            if (
+                _has_channels(devices, i, "max_output_channels")
+                and token in name
+                and not any(x in name for x in ignored_tokens)
+            ):
+                return i
+
+    for i, d in enumerate(devices):
+        name = d["name"].lower()
+        if (
+            _has_channels(devices, i, "max_output_channels")
+            and not any(x in name for x in ignored_tokens)
+        ):
+            return i
+
+    for i, _ in enumerate(devices):
+        if _has_channels(devices, i, "max_output_channels"):
+            return i
+    return None
+
+
+def configure_output_device(preferred: str | int | None = None) -> int | None:
+    """Pick a usable sounddevice output when the OS default is unset."""
+    with _OUTPUT_DEVICE_LOCK:
+        try:
+            output_index = _find_output_device(preferred)
+            if output_index is None:
+                print("[TTS] Warning: no audio output device found.")
+                return None
+            sd.default.device = (_current_default_input(), output_index)
+            info = sd.query_devices(output_index)
+            print(f"[TTS] Using output device {output_index}: {info['name']}")
+            return output_index
+        except Exception as exc:
+            print(f"[TTS] Output device setup failed: {exc}")
+            return None
+
+
+def _ensure_output_device() -> None:
+    if _current_default_output() is None:
+        configure_output_device()
+
+
+def _speech_timeout(text: str, base: float = 12.0, cap: float = 90.0) -> float:
+    return min(cap, max(base, len(text) / 12.0))
+
+
+def _looks_cyrillic(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    cyrillic = sum("а" <= ch.lower() <= "я" or ch.lower() == "ё" for ch in letters)
+    return cyrillic / len(letters) >= 0.25
+
+
+def _tts_language(text: str) -> str:
+    return "ru" if _looks_cyrillic(text) else "en"
+
+
+def _prepare_spoken_text(text: str) -> str:
+    clean = str(text)
+    clean = re.sub(r"```.*?```", " ", clean, flags=re.S)
+    clean = re.sub(r"`([^`]+)`", r"\1", clean)
+    clean = re.sub(r"https?://\S+", " ссылка ", clean)
+    clean = clean.replace("JARVIS", "Jarvis").replace("MARK XL", "Mark XL")
+    clean = clean.replace("—", ", ").replace("–", ", ")
+    clean = re.sub(r"[*_#>\[\]{}|]+", " ", clean)
+    clean = re.sub(r"\s+", " ", clean)
+    return clean.strip()
+
+
+def _speak_with_system_tts(text: str) -> bool:
+    """Fallback TTS through the OS when neural TTS or sounddevice playback fails."""
+    clean = _prepare_spoken_text(text)
+    if not clean:
+        return False
+
+    timeout = _speech_timeout(clean)
+    lang = _tts_language(clean)
+
+    commands: list[list[str]] = []
+    if os.name == "nt":
+        escaped = clean.replace("'", "''")
+        script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$s.Speak('{escaped}')"
+        )
+        commands.append(["powershell", "-NoProfile", "-Command", script])
+    elif os.uname().sysname == "Darwin":
+        voice = "Milena" if lang == "ru" else "Alex"
+        commands.append(["say", "-v", voice, clean])
+        commands.append(["say", clean])
+    else:
+        commands.extend([
+            ["spd-say", "-w", "-l", lang, clean],
+            ["espeak-ng", "-v", lang, clean],
+            ["espeak", "-v", lang, clean],
+        ])
+
+    for cmd in commands:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+            if result.returncode == 0:
+                print(f"[TTS] Spoke via system fallback: {cmd[0]}")
+                return True
+        except Exception as exc:
+            print(f"[TTS] System fallback failed ({cmd[0]}): {exc}")
+
+    print("[TTS] No working system TTS fallback found.")
+    return False
+
 
 def _to_numpy(samples) -> np.ndarray:
     """Convert samples to float32 numpy array.
@@ -81,8 +257,12 @@ def _play_np(samples, sample_rate: int) -> None:
     """Play float32 mono (or stereo) audio via sounddevice.
     Accepts numpy arrays or PyTorch tensors.
     """
-    sd.play(_to_numpy(samples), sample_rate)
-    sd.wait()
+    arr = np.asarray(_to_numpy(samples), dtype=np.float32)
+    if arr.size == 0:
+        return
+    arr = np.ascontiguousarray(np.clip(arr, -1.0, 1.0))
+    _ensure_output_device()
+    sd.play(arr, sample_rate, blocking=True)
 
 
 def _play_audio_bytes(audio_bytes: bytes) -> None:
@@ -93,9 +273,12 @@ def _play_audio_bytes(audio_bytes: bytes) -> None:
         output_format=miniaudio.SampleFormat.FLOAT32,
         nchannels=1,
     )
-    samples = np.array(decoded.samples, dtype=np.float32)
-    sd.play(samples, decoded.sample_rate)
-    sd.wait()
+    samples = np.asarray(decoded.samples, dtype=np.float32)
+    if samples.size == 0:
+        return
+    samples = np.ascontiguousarray(np.clip(samples, -1.0, 1.0))
+    _ensure_output_device()
+    sd.play(samples, decoded.sample_rate, blocking=True)
 
 
 # ---------------------------------------------------------------------------
@@ -108,22 +291,54 @@ class EdgeTTSEngine:
     def __init__(self, voice: str = "en-US-GuyNeural"):
         self.voice = voice
 
+    def _voice_for_text(self, text: str) -> str:
+        if _looks_cyrillic(text) and self.voice.lower().startswith("en-"):
+            return os.getenv("MARKXL_RU_EDGE_VOICE", "ru-RU-DmitryNeural")
+        return self.voice
+
     def speak(self, text: str) -> None:
         loop = asyncio.new_event_loop()
         try:
-            audio_bytes = loop.run_until_complete(self._synth(text))
+            timeout = float(os.getenv("MARKXL_EDGETTS_TIMEOUT", "20"))
+            audio_bytes = loop.run_until_complete(
+                asyncio.wait_for(self._synth(text), timeout=timeout)
+            )
+        except Exception as e:
+            print(f"[TTS] EdgeTTS synth failed: {e}")
+            _speak_with_system_tts(text)
+            return
         finally:
             loop.close()
-        if audio_bytes:
-            _play_audio_bytes(audio_bytes)
+        if audio_bytes and len(audio_bytes) > 100:
+            try:
+                _play_audio_bytes(audio_bytes)
+            except Exception as e:
+                print(f"[TTS] Playback error (trying fallback): {e}")
+                try:
+                    import miniaudio
+                    decoded = miniaudio.decode(audio_bytes, output_format=miniaudio.SampleFormat.FLOAT32, nchannels=1)
+                    samples = np.asarray(decoded.samples, dtype=np.float32)
+                    samples = np.ascontiguousarray(np.clip(samples, -1.0, 1.0))
+                    _ensure_output_device()
+                    sd.play(samples, decoded.sample_rate, blocking=True)
+                except Exception as e2:
+                    print(f"[TTS] Playback failed: {e2}")
+                    _speak_with_system_tts(text)
+        else:
+            print(f"[TTS] Warning: no audio received (bytes={len(audio_bytes) if audio_bytes else 0})")
+            _speak_with_system_tts(text)
 
     async def _synth(self, text: str) -> bytes:
         import edge_tts
-        comm = edge_tts.Communicate(text, self.voice)
+        comm = edge_tts.Communicate(text, self._voice_for_text(text))
         buf  = bytearray()
+        audio_chunks = 0
         async for chunk in comm.stream():
             if chunk["type"] == "audio":
                 buf.extend(chunk["data"])
+                audio_chunks += 1
+        if audio_chunks == 0:
+            print(f"[TTS] Warning: stream returned 0 audio chunks for: {text[:50]}")
         return bytes(buf)
 
 
@@ -410,6 +625,7 @@ class TTSPlayer:
             self._engine.speak(text)
         except Exception as e:
             print(f"[TTS] Error: {e}")
+            _speak_with_system_tts(text)
         finally:
             with self._lock:
                 self._playing = False
@@ -427,6 +643,12 @@ class TTSPlayer:
 # ---------------------------------------------------------------------------
 
 def create_tts_player(config: dict) -> TTSPlayer:
+    configure_output_device(
+        config.get("tts_output_device")
+        or config.get("audio_output_device")
+        or config.get("output_device")
+    )
+
     engine_name = config.get("tts_engine", "edgetts").lower()
     if engine_name == "kokoro":
         voice  = config.get("tts_voice", "af_heart")

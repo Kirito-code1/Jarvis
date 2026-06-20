@@ -13,6 +13,7 @@ psutil
 pillow
 sounddevice
 numpy
+scipy
 soundfile
 requests
 

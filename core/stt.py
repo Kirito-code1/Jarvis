@@ -15,6 +15,13 @@ class WhisperSTT:
         import os
         from faster_whisper import WhisperModel
         print(f"[STT] Loading Whisper '{model_name}'…")
+
+        # Always allow network access for model download on first run.
+        # The offline flags in main.py block HuggingFace — remove them here
+        # so the one-time model download can proceed.
+        for _key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+            os.environ.pop(_key, None)
+
         try:
             import torch
             device  = "cuda" if torch.cuda.is_available() else "cpu"
@@ -25,18 +32,14 @@ class WhisperSTT:
         try:
             self._model = WhisperModel(model_name, device=device, compute_type=compute)
         except Exception as _first_err:
-            # Offline flag set but model not cached yet → clear flags and download once.
-            # Keywords cover multiple huggingface_hub error message variants across versions.
             _e = str(_first_err).lower()
             _offline_keywords = (
                 "offline", "not found", "cache", "localentry",
                 "does not exist", "outgoing", "local_files_only",
+                "connection", "timeout", "refused",
             )
             if any(k in _e for k in _offline_keywords):
                 print(f"[STT] Whisper '{model_name}' not in local cache — downloading (one-time, internet required)…")
-                os.environ.pop("HF_HUB_OFFLINE",      None)
-                os.environ.pop("TRANSFORMERS_OFFLINE", None)
-                os.environ.pop("HF_DATASETS_OFFLINE",  None)
                 try:
                     self._model = WhisperModel(model_name, device=device, compute_type=compute)
                 except Exception as _dl_err:

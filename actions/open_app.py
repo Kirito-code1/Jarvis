@@ -57,6 +57,7 @@ _APP_ALIASES: dict[str, dict[str, str]] = {
     "instagram":          {"Windows": "Instagram",               "Darwin": "Instagram",            "Linux": "firefox"},
     "tiktok":             {"Windows": "TikTok",                  "Darwin": "TikTok",               "Linux": "firefox"},
     "notion":             {"Windows": "Notion",                  "Darwin": "Notion",               "Linux": "notion"},
+    "todoist":            {"Windows": "Todoist",                 "Darwin": "Todoist",              "Linux": "todoist"},
     "obsidian":           {"Windows": "Obsidian",                "Darwin": "Obsidian",             "Linux": "obsidian"},
     "capcut":             {"Windows": "CapCut",                  "Darwin": "CapCut",               "Linux": "capcut"},
     "steam":              {"Windows": "steam",                   "Darwin": "Steam",                "Linux": "steam"},
@@ -255,3 +256,60 @@ def open_app(
     except Exception as e:
         print(f"[open_app] Error: {e}")
         return f"Failed to open {app_name}: {e}"
+
+
+def close_app_by_name(
+    parameters=None,
+    response=None,
+    player=None,
+    session_memory=None,
+) -> str:
+    app_name = (parameters or {}).get("app_name", "").strip()
+    if not app_name:
+        return "No application name provided."
+    if not _PSUTIL:
+        return "psutil is not installed. Run: pip install psutil"
+
+    normalized = _normalize(app_name)
+    candidates = {
+        app_name.lower(),
+        normalized.lower(),
+        normalized.lower().replace(" ", "-"),
+        normalized.lower().replace(" ", "_"),
+    }
+    candidates = {c for c in candidates if c}
+
+    current_pid = psutil.Process().pid
+    matched = []
+
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            if proc.info["pid"] == current_pid:
+                continue
+            name = (proc.info.get("name") or "").lower()
+            cmdline = " ".join(proc.info.get("cmdline") or []).lower()
+            if any(c in name or c in cmdline for c in candidates):
+                matched.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    if not matched:
+        return f"Could not find a running app named {app_name}."
+
+    if player:
+        player.write_log(f"[close_app] {app_name}")
+
+    for proc in matched:
+        try:
+            proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    gone, alive = psutil.wait_procs(matched, timeout=3)
+    for proc in alive:
+        try:
+            proc.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    return f"Closed {app_name}."

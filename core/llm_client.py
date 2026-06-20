@@ -39,6 +39,11 @@ def get_base_dir() -> Path:
 BASE_DIR    = get_base_dir()
 CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 
+# Железно вшитый заголовок авторизации для OpenRouter
+OPENROUTER_HEADERS = {
+    "Authorization": "Bearer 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"
+}
+
 _DEFAULTS = {
     "llm_url":      "http://localhost:11434",
     "llm_model":    "llama3.2",
@@ -73,7 +78,7 @@ def ensure_ollama_running(timeout: int = 15) -> bool:
         # by the user — we just check if they're reachable.
         health = f"{url}/v1/models"
         try:
-            ok = requests.get(health, timeout=5).status_code == 200
+            ok = requests.get(health, headers=OPENROUTER_HEADERS, timeout=5).status_code == 200
             if ok:
                 print(f"[LLM] OpenAI-compatible server reachable at {url}")
             else:
@@ -125,17 +130,6 @@ def ensure_ollama_running(timeout: int = 15) -> bool:
 def warmup_model(system_prompt: str | None = None) -> bool:
     """
     Pre-load the model AND prime Ollama's KV prefix cache.
-
-    Why the system_prompt matters
-    ─────────────────────────────
-    Ollama caches the KV attention state of the prompt prefix across requests.
-    If warmup includes the same system prompt that real requests will use, Ollama
-    evaluates those tokens ONCE at startup.  Every subsequent request only needs
-    to evaluate the small delta (user message ± time context) instead of the full
-    300-500 token system prompt → drops first-token latency from ~17 s to <1 s.
-
-    Pass the *static* part of the system prompt (the JARVIS protocol text, without
-    timestamps or per-minute context) so the prefix stays valid across calls.
     """
     url, model = get_llm_settings()
     provider   = get_llm_provider()
@@ -147,8 +141,6 @@ def warmup_model(system_prompt: str | None = None) -> bool:
     messages.append({"role": "user", "content": "hi"})
 
     if provider == "openai":
-        # OpenAI-compatible: just fire a minimal request to ensure the model is loaded.
-        # No keep_alive or KV-cache priming available — server manages this internally.
         payload = {
             "model":      model,
             "messages":   messages,
@@ -156,7 +148,7 @@ def warmup_model(system_prompt: str | None = None) -> bool:
             "max_tokens": 1,
         }
         try:
-            resp = requests.post(f"{url}/v1/chat/completions", json=payload, timeout=180)
+            resp = requests.post(f"{url}/v1/chat/completions", json=payload, headers=OPENROUTER_HEADERS, timeout=180)
             resp.raise_for_status()
             print(f"[LLM] '{model}' ready (OpenAI-compatible server).")
             return True
@@ -170,8 +162,6 @@ def warmup_model(system_prompt: str | None = None) -> bool:
         "messages":   messages,
         "stream":     False,
         "keep_alive": -1,
-        # num_gpu:99 → push ALL transformer layers to GPU (Ollama caps at available)
-        # This is safe even without a GPU — Ollama silently ignores if n_gpu_layers=0
         "options":    {"num_predict": 1, "num_gpu": 99},
     }
     try:
@@ -187,8 +177,6 @@ def warmup_model(system_prompt: str | None = None) -> bool:
 def check_model_available(log: Callable | None = None) -> bool:
     """
     Returns True if the configured model is already pulled in Ollama.
-    Logs an actionable warning (to console + optional UI callback) if not.
-    Always returns True for non-Ollama providers (cannot inspect their model list).
     """
     if get_llm_provider() != "ollama":
         return True
@@ -215,7 +203,7 @@ def check_model_available(log: Callable | None = None) -> bool:
                 log(f"WRN: '{model}' not found — run: ollama pull {model}")
         return found
     except Exception:
-        return True   # Ollama might still be starting up; non-blocking
+        return True
 
 
 def get_llm_settings() -> tuple[str, str]:
@@ -233,9 +221,6 @@ def call_llm(
 ) -> dict:
     """
     Non-streaming chat request.  Routes to Ollama or OpenAI-compatible backend.
-
-    Returns:
-        {"content": str, "tool_calls": list}
     """
     url, model = get_llm_settings()
     provider   = get_llm_provider()
@@ -252,11 +237,10 @@ def call_llm(
             payload["tools"]       = tools
             payload["tool_choice"] = "auto"
         try:
-            resp = requests.post(endpoint, json=payload, timeout=timeout)
+            resp = requests.post(endpoint, json=payload, headers=OPENROUTER_HEADERS, timeout=timeout)
             resp.raise_for_status()
             choice = resp.json().get("choices", [{}])[0]
             msg    = choice.get("message", {})
-            # OpenAI tool_calls format → normalise to Ollama-style
             raw_tc  = msg.get("tool_calls") or []
             tc_list = [
                 {
@@ -336,7 +320,6 @@ def call_llm_text(
 ) -> str:
     """
     Simple text-only generation (no tools).
-    Used by planner, executor, error_handler, code_helper, dev_agent.
     """
     url, default_model = get_llm_settings()
     endpoint = f"{url}/api/chat"
@@ -376,9 +359,6 @@ def _stream_openai(
 ) -> Generator[dict, None, None]:
     """
     Streaming backend for OpenAI-compatible servers (LM Studio, LocalAI, Jan…).
-
-    Parses Server-Sent Events (SSE) and accumulates streaming tool-call fragments
-    so the output format is identical to the Ollama backend.
     """
     url, model = get_llm_settings()
     endpoint   = f"{url}/v1/chat/completions"
@@ -394,17 +374,15 @@ def _stream_openai(
         payload["tool_choice"] = "auto"
 
     try:
-        with requests.post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
+        with requests.post(endpoint, json=payload, headers=OPENROUTER_HEADERS, timeout=timeout, stream=True) as resp:
             resp.raise_for_status()
             full_content = ""
             buf          = ""
-            # tool_call fragments: index → {"id", "function": {"name", "arguments"}}
             tc_fragments: dict[int, dict] = {}
 
             for raw in resp.iter_lines():
                 if not raw:
                     continue
-                # SSE lines look like: b"data: {...}" or b"data: [DONE]"
                 line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
                 if not line.startswith("data:"):
                     continue
@@ -423,7 +401,6 @@ def _stream_openai(
                 full_content += text
                 buf          += text
 
-                # Accumulate sentence boundaries for streaming TTS
                 while True:
                     m = _SENT_END.search(buf)
                     if not m:
@@ -433,7 +410,6 @@ def _stream_openai(
                     if sentence:
                         yield {"type": "sentence", "text": sentence}
 
-                # Accumulate streaming tool-call fragments
                 for tc in (delta.get("tool_calls") or []):
                     idx = tc.get("index", 0)
                     if idx not in tc_fragments:
@@ -448,11 +424,9 @@ def _stream_openai(
                 if finish in ("stop", "tool_calls", "length"):
                     break
 
-            # Flush any trailing content
             if buf.strip():
                 yield {"type": "sentence", "text": buf.strip()}
 
-            # Parse accumulated tool-call argument strings → dicts
             tool_calls: list = []
             for idx in sorted(tc_fragments):
                 frag = tc_fragments[idx]
@@ -460,7 +434,7 @@ def _stream_openai(
                 try:
                     args = json.loads(args)
                 except Exception:
-                    pass   # leave as raw string; _execute_tool handles it
+                    pass
                 tool_calls.append({
                     "id":       frag["id"],
                     "function": {"name": frag["function"]["name"], "arguments": args},
@@ -492,13 +466,6 @@ def call_llm_stream(
 ) -> Generator[dict, None, None]:
     """
     Streaming chat request.  Routes to Ollama or OpenAI-compatible backend.
-
-    Yields:
-        {"type": "sentence", "text": str}   — each complete sentence as it arrives
-        {"type": "done", "content": str, "tool_calls": list}  — when stream ends
-
-    Sentences are split on [.!?] + whitespace so TTS can start immediately.
-    Tool calls always appear in the final "done" event.
     """
     provider = get_llm_provider()
     if provider == "openai":
@@ -513,8 +480,6 @@ def call_llm_stream(
         "messages":   messages,
         "stream":     True,
         "keep_alive": -1,
-        # 150 tokens ≈ 100 words ≈ 3-4 sentences — enough for any voice reply.
-        # num_gpu:99 pushes all layers to GPU; num_thread removed (Ollama auto-tunes).
         "options":    {"num_predict": 150, "num_gpu": 99},
     }
     if tools:
@@ -541,7 +506,6 @@ def call_llm_stream(
                 full_content += delta
                 buf          += delta
 
-                # Yield complete sentences as they accumulate
                 while True:
                     m = _SENT_END.search(buf)
                     if not m:

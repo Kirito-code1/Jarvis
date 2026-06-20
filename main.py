@@ -37,6 +37,7 @@ _BASE_PKGS = [
     ("PyQt6",       "PyQt6"),
     ("psutil",      "psutil"),
     ("numpy",       "numpy"),
+    ("scipy",       "scipy"),
     ("sounddevice", "sounddevice"),
     ("PIL",         "pillow"),
     ("requests",    "requests"),
@@ -57,6 +58,7 @@ _bootstrap()
 # ───────────────────────────────────────────────────────────────────────────
 
 import json
+import math
 import queue
 import re
 import sys
@@ -67,6 +69,7 @@ from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
+import scipy.signal
 
 from ui import JarvisUI
 from memory.memory_manager import load_memory, update_memory, format_memory_for_prompt
@@ -74,7 +77,7 @@ from core.llm_client import call_llm, call_llm_stream, get_llm_settings
 
 from actions.file_processor    import file_processor
 from actions.flight_finder     import flight_finder
-from actions.open_app          import open_app
+from actions.open_app          import open_app, close_app_by_name
 from actions.weather_report    import weather_action
 from actions.send_message      import send_message
 from actions.reminder          import reminder
@@ -106,8 +109,32 @@ API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
 
 SAMPLE_RATE_IN = 16_000
+SAMPLE_RATE_MIC = 48_000  # default mic sample rate (most common on Linux)
 BLOCK_SIZE     = 1_024
 CHANNELS       = 1
+
+def _resample(chunk: np.ndarray, from_sr: int, to_sr: int) -> np.ndarray:
+    """Resample audio chunk from from_sr to to_sr using scipy."""
+    arr = np.asarray(chunk)
+    if from_sr == to_sr:
+        return arr
+    if arr.size == 0:
+        return arr
+
+    src_dtype = arr.dtype
+    gcd = math.gcd(int(from_sr), int(to_sr))
+    up = int(to_sr) // gcd
+    down = int(from_sr) // gcd
+    resampled = scipy.signal.resample_poly(
+        arr.astype(np.float32, copy=False),
+        up,
+        down,
+    )
+
+    if np.issubdtype(src_dtype, np.integer):
+        info = np.iinfo(src_dtype)
+        return np.clip(resampled, info.min, info.max).astype(src_dtype)
+    return resampled.astype(np.float32, copy=False)
 
 # ---------------------------------------------------------------------------
 # Tool declarations (Gemini format kept for readability;
@@ -569,9 +596,9 @@ class _VADBuffer:
     def __init__(
         self,
         sample_rate:    int   = 16_000,
-        silence_sec:    float = 0.7,    # silence after last word → send to STT
-        speech_thresh:  float = 0.008,  # RMS above this = speech  (0.008 catches voice at 3-4 m; raise if mic picks up too much room noise)
-        silence_thresh: float = 0.004,  # RMS below this = silence (half of speech_thresh — hysteresis prevents mid-sentence cuts)
+        silence_sec:    float = 0.7,
+        speech_thresh:  float = 0.006,  # RMS above this = speech
+        silence_thresh: float = 0.003,  # half of speech_thresh
         min_speech_sec: float = 0.3,
         max_speech_sec: float = 30.0,
     ):
@@ -585,16 +612,6 @@ class _VADBuffer:
         self._in_spch       = False
         self._sil_cnt       = 0
     def process(self, chunk: np.ndarray) -> np.ndarray | None:
-        """
-        Feed one audio chunk (float32 mono).
-        Returns complete utterance when speech ends, otherwise None.
-
-        Uses hysteresis thresholds so the detector doesn't flicker:
-          - speech starts when RMS > speech_thresh  (0.008 = ~3-4 m range)
-          - speech ends only when RMS < silence_thresh  (0.004 = half of start)
-        The gap between the two thresholds prevents mid-sentence cuts on
-        natural pauses and quiet consonants.
-        """
         rms     = float(np.sqrt(np.mean(chunk ** 2)))
         total_n = sum(len(c) for c in self._buf)
 
@@ -636,6 +653,7 @@ class JarvisLocal:
         self._tts_ready       = threading.Event()   # set when TTS engine is loaded
         self._speaking        = False
         self._speaking_lock   = threading.Lock()
+        self._tts_warned      = False
         self._text_queue:     queue.Queue = queue.Queue()
         self._tts_queue:      queue.Queue = queue.Queue()
         self._conversation:   list[dict]  = []
@@ -691,6 +709,10 @@ class JarvisLocal:
                         self._speaking = True
                     self.ui.set_state("SPEAKING")
                     self._tts.speak(text)
+                elif text and self._tts_ready.is_set() and not self._tts:
+                    if not self._tts_warned:
+                        self.ui.write_log("ERR: TTS unavailable — responses will only appear in the log.")
+                        self._tts_warned = True
             except Exception as e:
                 print(f"[TTS] speak error: {e}")
             finally:
@@ -710,10 +732,8 @@ class JarvisLocal:
             self.ui.set_state("LISTENING")
 
     def speak(self, text: str) -> None:
-        if not text or not self._tts:
+        if not text:
             return
-        with self._speaking_lock:
-            self._speaking = True
         self._tts_queue.put(text)
 
     def speak_error(self, tool_name: str, error) -> None:
@@ -1101,12 +1121,79 @@ class JarvisLocal:
     # STT listening loops
     # ------------------------------------------------------------------
 
+    def _detect_mic_device(self) -> int:
+        """Find the best microphone device index.
+        Respects the OS/default input first; PipeWire/Pulse defaults are usually
+        more reliable than opening raw hw devices directly.
+        """
+        devices = sd.query_devices()
+
+        def has_input(index: int) -> bool:
+            try:
+                return devices[index]["max_input_channels"] > 0
+            except Exception:
+                return False
+
+        override = str(
+            self._config.get("mic_device")
+            or _os.getenv("MARKXL_MIC_DEVICE")
+            or ""
+        ).strip()
+        if override:
+            if override.isdigit() and has_input(int(override)):
+                return int(override)
+            needle = override.lower()
+            for i, d in enumerate(devices):
+                if has_input(i) and needle in d["name"].lower():
+                    return i
+            self.ui.write_log(f"WRN: mic_device '{override}' not found; using default input.")
+
+        default_device = sd.default.device
+        default_input = default_device[0] if isinstance(default_device, (list, tuple)) else default_device
+        if isinstance(default_input, int) and default_input >= 0 and has_input(default_input):
+            return default_input
+
+        preferred = ("default", "pipewire", "pulse", "jack")
+        ignored = ("monitor", "loopback", "output", "speaker", "hdmi")
+        for token in preferred:
+            for i, d in enumerate(devices):
+                name = d["name"].lower()
+                if has_input(i) and token in name and not any(x in name for x in ignored):
+                    return i
+
+        for i, d in enumerate(devices):
+            name = d["name"].lower()
+            if has_input(i) and not any(x in name for x in ignored):
+                return i
+
+        for i, _ in enumerate(devices):
+            if has_input(i):
+                return i
+        raise RuntimeError("No microphone found")
+
     def _listen_whisper(self) -> None:
         """Mic → VAD → Whisper → LLM loop."""
         vad = _VADBuffer()
         q: queue.Queue = queue.Queue(maxsize=200)
 
+        mic_device = self._detect_mic_device()
+        mic_info = sd.query_devices(mic_device)
+        mic_sr = int(mic_info.get("default_samplerate") or SAMPLE_RATE_MIC)
+        print(f"[MIC] Using device {mic_device}: {mic_info['name']} (samplerate={mic_sr})")
+
+        if self._stt is None:
+            self.ui.write_log("ERR: STT not loaded — cannot listen (Whisper model download failed).")
+            self.ui.write_log("     Fix: run with internet once, or set stt_engine=vosk in config.")
+            while True:
+                try:
+                    q.get(timeout=1)
+                except queue.Empty:
+                    pass
+            return
+
         def callback(indata, frames, time_info, status):
+            if status:
+                print(f"[MIC] Status: {status}")
             with self._speaking_lock:
                 is_speaking = self._speaking
             if not is_speaking and not self.ui.muted:
@@ -1117,17 +1204,24 @@ class JarvisLocal:
 
         try:
             with sd.InputStream(
-                samplerate=SAMPLE_RATE_IN,
+                samplerate=mic_sr,
+                device=mic_device,
                 channels=CHANNELS,
                 dtype="float32",
                 blocksize=BLOCK_SIZE,
                 callback=callback,
             ):
-                self.ui.write_log("SYS: Mic active (Whisper STT).")
+                self.ui.write_log(f"SYS: Mic active (Whisper STT, sr={mic_sr}).")
                 while True:
                     try:
-                        chunk = q.get(timeout=0.1)
-                        audio = vad.process(chunk.flatten())
+                        chunk = np.asarray(q.get(timeout=0.1)).reshape(-1)
+                        if chunk.size == 0:
+                            continue
+                        # Resample from mic rate to 16kHz expected by Whisper
+                        if mic_sr != SAMPLE_RATE_IN:
+                            chunk = _resample(chunk, mic_sr, SAMPLE_RATE_IN)
+                        chunk = chunk.astype(np.float32, copy=False)
+                        audio = vad.process(chunk)
                         if audio is not None:
                             self.ui.set_state("THINKING")
                             text = self._stt.transcribe(audio)
@@ -1148,7 +1242,14 @@ class JarvisLocal:
         """Mic → Vosk streaming → LLM loop."""
         q: queue.Queue = queue.Queue(maxsize=200)
 
+        mic_device = self._detect_mic_device()
+        mic_info = sd.query_devices(mic_device)
+        mic_sr = int(mic_info.get("default_samplerate") or SAMPLE_RATE_MIC)
+        print(f"[MIC] Using device {mic_device}: {mic_info['name']} (samplerate={mic_sr})")
+
         def callback(indata, frames, time_info, status):
+            if status:
+                print(f"[MIC] Status: {status}")
             with self._speaking_lock:
                 is_speaking = self._speaking
             if not is_speaking and not self.ui.muted:
@@ -1159,16 +1260,23 @@ class JarvisLocal:
 
         try:
             with sd.InputStream(
-                samplerate=SAMPLE_RATE_IN,
+                samplerate=mic_sr,
+                device=mic_device,
                 channels=CHANNELS,
                 dtype="int16",
                 blocksize=4096,
                 callback=callback,
             ):
-                self.ui.write_log("SYS: Mic active (Vosk STT).")
+                self.ui.write_log(f"SYS: Mic active (Vosk STT, sr={mic_sr}).")
                 while True:
                     try:
-                        chunk = q.get(timeout=0.1)
+                        chunk = np.asarray(q.get(timeout=0.1)).reshape(-1)
+                        if chunk.size == 0:
+                            continue
+                        # Resample from mic rate to 16kHz expected by Vosk
+                        if mic_sr != SAMPLE_RATE_IN:
+                            chunk = _resample(chunk, mic_sr, SAMPLE_RATE_IN)
+                        chunk = chunk.astype(np.int16, copy=False)
                         text, is_final = self._stt.process_chunk(chunk.tobytes())
                         if is_final and text.strip():
                             self._process_message(text)

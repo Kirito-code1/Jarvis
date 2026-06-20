@@ -20,6 +20,7 @@ _CORE: list[tuple[str, str]] = [
     ("PIL",                "pillow"),
     ("sounddevice",        "sounddevice"),
     ("numpy",              "numpy"),
+    ("scipy",              "scipy"),
     ("requests",           "requests"),
     ("bs4",                "beautifulsoup4"),
     ("duckduckgo_search",  "duckduckgo-search"),

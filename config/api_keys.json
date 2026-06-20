@@ -1,0 +1,12 @@
+{
+    "stt_engine": "whisper",
+    "stt_model": "base",
+    "stt_language": "auto",
+    "llm_provider": "openai",
+    "llm_url": "https://openrouter.ai/api",
+    "llm_model": "openai/gpt-oss-120b:free",
+    "tts_engine": "edgetts",
+    "tts_voice": "en-US-GuyNeural",
+    "tts_speed": "1.0",
+    "elevenlabs_api_key": ""
+}
